@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import {
   Archive,
   Brain,
@@ -28,17 +28,30 @@ import {
 import {
   addDays,
   formatHeading,
-  formatTime,
   isToday,
   localDate,
-  minutesToTime,
-  timeToMinutes,
 } from "./lib/dates";
 import { autoPlan } from "./lib/optimizer";
-import { resolveOccurrences } from "./lib/recurrence";
+import { hasConflict, moveTask, reorderTasks, resizeTask, runConfirmed } from "./lib/tasks";
+import { BrainItem, Timeline } from "./components/schedule/Schedule";
+import { parseQuickEntry } from "./lib/quickEntry";
+import { useSharedPlanner } from "./hooks/useSharedPlanner";
+import { SharingPanel } from "./components/settings/SharingPanel";
+import { TodayOverview } from "./components/today/TodayOverview";
+import { MobileAgenda } from "./components/today/MobileAgenda";
+import {
+  deleteRecurring,
+  editRecurring,
+  resolveOccurrences,
+  type SeriesScope,
+} from "./lib/recurrence";
+import { enableNotifications, notifyFocusComplete } from "./lib/notifications";
 import {
   defaultState,
+  clearFocusState,
+  loadFocusState,
   loadState,
+  saveFocusState,
   saveState,
   validateImport,
 } from "./lib/storage";
@@ -51,17 +64,23 @@ import {
   type Task,
 } from "./types";
 
-type View = "day" | "matrix" | "recurring" | "completed" | "settings";
-type TaskDraft = { type?: Task["type"] | RecurringTask["type"]; title?: string; notes?: string; date?: string; startTime?: string; estimatedMinutes?: number; priority?: Task["priority"]; urgent?: boolean; important?: boolean; preferredTime?: Task["preferredTime"]; locked?: boolean; recurrence?: RecurringTask["recurrence"] };
-const uid = () => crypto.randomUUID();
-const label: { [K in DisplayTask["origin"]]: string } = {
-  "one-off": "One-off",
-  "brain-dump": "Brain dump",
-  recurring: "Repeating",
-  "daily-routine": "Routine",
-  carried: "Carried",
+type View = "day" | "tasks" | "plan" | "settings";
+type TaskDraft = {
+  type?: Task["type"] | RecurringTask["type"];
+  title?: string;
+  notes?: string;
+  date?: string;
+  startTime?: string;
+  estimatedMinutes?: number;
+  priority?: Task["priority"];
+  urgent?: boolean;
+  important?: boolean;
+  preferredTime?: Task["preferredTime"];
+  locked?: boolean;
+  recurrence?: RecurringTask["recurrence"];
+  scope?: SeriesScope;
 };
-
+const uid = () => crypto.randomUUID();
 export default function App() {
   const [state, setState] = useState<PlannerState>(loadState);
   const [date, setDate] = useState(state.settings.lastDate);
@@ -76,6 +95,7 @@ export default function App() {
       unscheduled: DisplayTask[];
     } | null>(null);
   const [undo, setUndo] = useState<PlannerState | null>(null);
+  const shared=useSharedPlanner(state,setState);
   useEffect(() => {
     saveState(state);
   }, [state]);
@@ -157,13 +177,37 @@ export default function App() {
         createdAt: now,
         updatedAt: now,
       };
-      commit(
-        (s) => ({
-          ...s,
-          recurring: [...s.recurring.filter((x) => x.id !== id), r],
-        }),
-        "Repeating task saved",
-      );
+      commit((s) => {
+        if (
+          editing &&
+          (editing.origin === "recurring" || editing.origin === "daily-routine")
+        ) {
+          const result = editRecurring(
+            s.recurring,
+            s.exceptions,
+            id,
+            date,
+            data.scope ?? "occurrence",
+            {
+              title: r.title,
+              notes: r.notes,
+              estimatedMinutes: r.estimatedMinutes,
+              priority: r.priority,
+              urgent: r.urgent,
+              important: r.important,
+              preferredTime: r.preferredTime,
+              defaultStartTime: r.defaultStartTime,
+            recurrence: data.scope ? { frequency:r.recurrence.frequency, daysOfWeek:r.recurrence.daysOfWeek, dayOfMonth:r.recurrence.dayOfMonth } : r.recurrence,
+            },
+          );
+          return {
+            ...s,
+            recurring: result.definitions,
+            exceptions: result.exceptions,
+          };
+        }
+        return { ...s, recurring: [...s.recurring, r] };
+      }, "Repeating task saved");
     } else {
       const t: Task = {
         id,
@@ -219,38 +263,87 @@ export default function App() {
       }));
   }
   function remove(t: DisplayTask) {
+    if (t.origin === "recurring" || t.origin === "daily-routine") {
+      const answer = prompt("Remove only this one, this and future tasks, or the whole repeating task? Type: one, future, or all", "one");
+      const choice = answer === "one" ? "occurrence" : answer === "future" ? "future" : answer === "all" ? "series" : null;
+      if (!choice || !["occurrence", "future", "series"].includes(choice))
+        return;
+      commit((s) => {
+        const result = deleteRecurring(
+          s.recurring,
+          s.exceptions,
+          t.sourceId,
+          date,
+          choice,
+        );
+        return {
+          ...s,
+          recurring: result.definitions,
+          exceptions: result.exceptions,
+        };
+      }, "Repeating task updated — Undo available");
+      return;
+    }
     commit(
-      (s) =>
-        t.origin === "recurring" || t.origin === "daily-routine"
-          ? {
-              ...s,
-              exceptions: [
-                ...s.exceptions,
-                {
-                  id: uid(),
-                  recurringTaskId: t.sourceId,
-                  date,
-                  completed: false,
-                  skipped: true,
-                  locked: false,
-                },
-              ],
-            }
-          : { ...s, tasks: s.tasks.filter((x) => x.id !== t.sourceId) },
+      (s) => ({ ...s, tasks: s.tasks.filter((x) => x.id !== t.sourceId) }),
       "Task removed — Undo available",
     );
   }
-  function runPlan() {
+  function runPlan(mode: "full" | "hours" | "next" = "full") {
+    const now = isToday(date) ? new Date().getHours() * 60 + new Date().getMinutes() : undefined;
     const result = autoPlan(
       tasks,
       state.settings.dayStart,
-      state.settings.dayEnd,
-      isToday(date)
-        ? new Date().getHours() * 60 + new Date().getMinutes()
-        : undefined,
+      mode === "hours" ? Math.min(state.settings.dayEnd, Math.ceil((now ?? state.settings.dayStart*60)/60)+3) : state.settings.dayEnd,
+      now,
     );
-    setPlan(result);
+    setPlan(mode === "next" ? {...result,suggestions:result.suggestions.slice(0,1),unscheduled:[]} : result);
     setDialog("plan");
+  }
+  function placeTask(id: string, startTime: string) {
+    const task = state.tasks.find((t) => t.id === id);
+    if (!task || task.locked) {
+      flash("Locked tasks cannot be moved");
+      return;
+    }
+    const candidate = { ...task, date, startTime };
+    const conflict = hasConflict(state.tasks, candidate);
+    if (
+      conflict &&
+      !confirm(`This overlaps “${conflict.title}”. Place it anyway?`)
+    )
+      return;
+    commit(
+      (s) => ({ ...s, tasks: moveTask(s.tasks, id, date, startTime) }),
+      "Task moved",
+    );
+  }
+  function changeDuration(t: DisplayTask, delta: number) {
+    if (t.locked) {
+      flash("Unlock this task before resizing it");
+      return;
+    }
+    const source = state.tasks.find((x) => x.id === t.sourceId);
+    if (!source) return;
+    const proposed = {
+      ...source,
+      estimatedMinutes: Math.min(
+        480,
+        Math.max(15, source.estimatedMinutes + delta),
+      ),
+    };
+    const conflict = hasConflict(state.tasks, proposed);
+    if (conflict) {
+      flash(`Resize conflicts with ${conflict.title}`);
+      return;
+    }
+    commit(
+      (s) => ({
+        ...s,
+        tasks: resizeTask(s.tasks, t.sourceId, delta, s.settings.dayEnd),
+      }),
+      "Duration updated",
+    );
   }
   function applyPlan() {
     if (!plan) return;
@@ -288,28 +381,21 @@ export default function App() {
             onClick={() => setView("day")}
           >
             <CalendarDays />
-            Day
+            Today
           </button>
           <button
-            className={view === "matrix" ? "active" : ""}
-            onClick={() => setView("matrix")}
+            className={view === "tasks" ? "active" : ""}
+            onClick={() => setView("tasks")}
           >
             <Brain />
-            Matrix
+            Tasks
           </button>
           <button
-            className={view === "recurring" ? "active" : ""}
-            onClick={() => setView("recurring")}
+            className={view === "plan" ? "active" : ""}
+            onClick={() => setView("plan")}
           >
             <RefreshCw />
-            Repeating
-          </button>
-          <button
-            className={view === "completed" ? "active" : ""}
-            onClick={() => setView("completed")}
-          >
-            <Archive />
-            Done
+            Plan
           </button>
         </nav>
         <div className="top-actions">
@@ -378,17 +464,18 @@ export default function App() {
               <button
                 className="secondary focus-action"
                 disabled={!selectedFocus}
-                onClick={() => setDialog("focus")}
+                onClick={() => {setEditing(selectedFocus??null);setDialog("focus")}}
               >
                 <Focus />
                 Focus
               </button>
-              <button className="primary" onClick={runPlan}>
+              <button className="primary" onClick={()=>runPlan("full")}>
                 <Sparkles />
-                Auto-Plan My Day
+                Plan My Day
               </button>
             </div>
           </section>
+          {isToday(date)&&<TodayOverview tasks={tasks} timeFormat={state.settings.timeFormat} onFocus={t=>{setEditing(t);setDialog("focus")}} onComplete={toggle} onAdd={()=>{setEditing(null);setDialog("task")}} onPlan={runPlan}/>}
           <main className={`workspace ${brainOpen ? "brain-visible" : ""}`}>
             <section className="schedule" aria-label="Daily schedule">
               <div className="schedule-head">
@@ -420,12 +507,15 @@ export default function App() {
                   setDialog("task");
                 }}
                 onDelete={remove}
+                onDropTask={placeTask}
+                onResize={changeDuration}
               />
+              <MobileAgenda tasks={tasks} timeFormat={state.settings.timeFormat} onOpen={t=>{setEditing(t);setDialog("task")}} onComplete={toggle}/>
             </section>
             <aside className="brain-panel">
               <div className="brain-head">
                 <div>
-                  <h2>Brain Dump</h2>
+                  <h2>Things on my mind</h2>
                   <span>{brain.length}</span>
                 </div>
                 <button
@@ -442,10 +532,7 @@ export default function App() {
                   placeholder="Capture a task…"
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && e.currentTarget.value.trim()) {
-                      saveTask({
-                        title: e.currentTarget.value.trim(),
-                        type: "brain-dump",
-                      });
+                          saveTask(parseQuickEntry(e.currentTarget.value.trim(),date));
                       e.currentTarget.value = "";
                     }
                   }}
@@ -477,6 +564,12 @@ export default function App() {
                         setDialog("task");
                       }}
                       onDelete={remove}
+                      onReorder={(active, over) =>
+                        setState((s) => ({
+                          ...s,
+                          tasks: reorderTasks(s.tasks, active, over),
+                        }))
+                      }
                     />
                   ))
                 ) : (
@@ -492,18 +585,18 @@ export default function App() {
           <nav className="mobile-nav">
             <button onClick={() => setView("day")}>
               <CalendarDays />
-              Day
+              Today
             </button>
-            <button onClick={() => setBrainOpen(!brainOpen)}>
+            <button onClick={() => {setView("day");setBrainOpen(!brainOpen)}}>
               <Brain />
-              Brain
+              Tasks
             </button>
             <button className="mobile-add" onClick={() => setDialog("task")}>
               <CirclePlus />
             </button>
-            <button onClick={() => setView("matrix")}>
+            <button onClick={() => setView("plan")}>
               <Menu />
-              Matrix
+              Plan
             </button>
             <button onClick={() => setView("settings")}>
               <Settings />
@@ -516,13 +609,13 @@ export default function App() {
               onClick={() => setBrainOpen(true)}
             >
               <Brain />
-              Brain Dump <span>{brain.length}</span>
+              Things on my mind <span>{brain.length}</span>
             </button>
           )}
         </>
       )}
-      {view === "matrix" && <Matrix tasks={tasks} onToggle={toggle} />}{" "}
-      {view === "recurring" && (
+      {view === "plan" && <Matrix tasks={tasks} onToggle={toggle} />}{" "}
+      {view === "tasks" && (
         <RecurringView
           tasks={state.recurring}
           onAdd={() => {
@@ -539,7 +632,7 @@ export default function App() {
           }
         />
       )}{" "}
-      {view === "completed" && (
+      {view === "tasks" && (
         <Completed
           tasks={state.tasks.filter((t) => t.completed)}
           onToggle={(t) =>
@@ -553,7 +646,7 @@ export default function App() {
         />
       )}{" "}
       {view === "settings" && (
-        <SettingsView state={state} setState={setState} flash={flash} />
+        <SettingsView state={state} setState={setState} flash={flash} shared={shared} />
       )}
       {dialog === "task" && (
         <TaskDialog
@@ -576,13 +669,15 @@ export default function App() {
           onApply={applyPlan}
         />
       )}{" "}
-      {dialog === "focus" && selectedFocus && (
+      {dialog === "focus" && (editing??selectedFocus) && (
         <FocusDialog
-          task={selectedFocus}
+          task={(editing??selectedFocus)!}
+          notificationsEnabled={state.settings.notificationsEnabled}
           onClose={() => setDialog(null)}
           onComplete={() => {
-            toggle(selectedFocus);
+            toggle((editing??selectedFocus)!);
             setDialog(null);
+            setEditing(null);
           }}
         />
       )}
@@ -626,6 +721,7 @@ export default function App() {
   );
 }
 
+/* Schedule and Brain Dump presentation moved to components/schedule/Schedule.tsx.
 function Timeline({
   tasks,
   settings,
@@ -633,6 +729,8 @@ function Timeline({
   onToggle,
   onEdit,
   onDelete,
+  onDropTask,
+  onResize,
 }: {
   tasks: DisplayTask[];
   settings: PlannerState["settings"];
@@ -640,6 +738,8 @@ function Timeline({
   onToggle: (t: DisplayTask) => void;
   onEdit: (t: DisplayTask) => void;
   onDelete: (t: DisplayTask) => void;
+  onDropTask: (id: string, time: string) => void;
+  onResize: (t: DisplayTask, delta: number) => void;
 }) {
   const hours = Array.from(
     { length: settings.dayEnd - settings.dayStart + 1 },
@@ -658,13 +758,23 @@ function Timeline({
         </div>
       )}
       {hours.map((h) => (
-        <div className="hour" key={h}>
+        <div
+          className="hour"
+          key={h}
+          onDragOver={(e) => {
+            e.preventDefault();
+            e.currentTarget.classList.add("drop-active");
+          }}
+          onDragLeave={(e) => e.currentTarget.classList.remove("drop-active")}
+          onDrop={(e) => {
+            e.preventDefault();
+            e.currentTarget.classList.remove("drop-active");
+            const id = e.dataTransfer.getData("text/task-id");
+            if (id) onDropTask(id, minutesToTime(h * 60));
+          }}
+        >
           <time>{formatTime(minutesToTime(h * 60), settings.timeFormat)}</time>
-          <button
-            aria-label={`Add task at ${h}:00`}
-            onClick={() => {}}
-            className="hour-line"
-          />
+          <div aria-label={`Drop tasks at ${h}:00`} className="hour-line" />
         </div>
       ))}
       {tasks.map((t) => {
@@ -674,6 +784,16 @@ function Timeline({
             key={t.id}
             className={`time-block ${t.completed ? "completed" : ""} p-${t.priority}`}
             style={{ top, height: Math.max(34, t.estimatedMinutes) }}
+            draggable={
+              !t.locked &&
+              (t.origin === "one-off" ||
+                t.origin === "brain-dump" ||
+                t.origin === "carried")
+            }
+            onDragStart={(e) => {
+              e.dataTransfer.setData("text/task-id", t.sourceId);
+              e.dataTransfer.effectAllowed = "move";
+            }}
           >
             <button
               className="check"
@@ -694,6 +814,22 @@ function Timeline({
               </small>
             </button>
             {t.locked && <Lock className="lock" />}
+            {!t.locked && (
+              <div className="resize-actions" aria-label="Duration controls">
+                <button
+                  aria-label={`Reduce ${t.title} by 15 minutes`}
+                  onClick={() => onResize(t, -15)}
+                >
+                  −
+                </button>
+                <button
+                  aria-label={`Increase ${t.title} by 15 minutes`}
+                  onClick={() => onResize(t, 15)}
+                >
+                  +
+                </button>
+              </div>
+            )}
             <button
               className="more"
               aria-label={`Delete ${t.title}`}
@@ -720,14 +856,31 @@ function BrainItem({
   onToggle,
   onSchedule,
   onDelete,
+  onReorder,
 }: {
   task: DisplayTask;
   onToggle: (t: DisplayTask) => void;
   onSchedule: (t: DisplayTask) => void;
   onDelete: (t: DisplayTask) => void;
+  onReorder?: (active: string, over: string) => void;
 }) {
   return (
-    <article className="brain-item">
+    <article
+      className="brain-item"
+      draggable
+      onDragStart={(e) => {
+        e.dataTransfer.setData("text/task-id", task.sourceId);
+        e.dataTransfer.effectAllowed = "move";
+      }}
+      onDragOver={(e) => {
+        if (onReorder) e.preventDefault();
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        const active = e.dataTransfer.getData("text/task-id");
+        if (active && onReorder) onReorder(active, task.sourceId);
+      }}
+    >
       <button
         className="check"
         onClick={() => onToggle(task)}
@@ -753,6 +906,7 @@ function BrainItem({
   );
 }
 
+*/
 function TaskDialog({
   date,
   editing,
@@ -797,6 +951,7 @@ function TaskDialog({
             urgent: fd.get("urgent") === "on",
             important: fd.get("important") === "on",
             locked: fd.get("locked") === "on",
+            scope: (fd.get("scope") as SeriesScope | null) ?? "occurrence",
             recurrence: {
               frequency: (type === "daily-routine"
                 ? "daily"
@@ -811,14 +966,14 @@ function TaskDialog({
       >
         <div className="modal-head">
           <div>
-            <span className="eyebrow">Task details</span>
-            <h2>{editing ? "Edit task" : "Add something to your day"}</h2>
+            <span className="eyebrow">{editing?"Make a change":"Quick add"}</span>
+            <h2>{editing ? "Edit this task" : "What is on your mind?"}</h2>
           </div>
           <button type="button" className="icon-btn" onClick={onClose}>
             <X />
           </button>
         </div>
-        <div className="segmented">
+        <div className={`segmented optional-fields ${advanced?"shown":""}`}>
           {(
             ["one-off", "recurring", "daily-routine", "brain-dump"] as const
           ).map((x) => (
@@ -848,8 +1003,8 @@ function TaskDialog({
             placeholder="What needs doing?"
           />
         </label>
-        <div className="form-row">
-          <label>
+        <div className={`form-row optional-fields ${advanced?"shown":""}`}>
+          <label className={`optional-fields ${advanced?"shown":""}`}>
             Date
             <input
               name="date"
@@ -877,26 +1032,40 @@ function TaskDialog({
           </label>
         </div>
         {(type === "recurring" || type === "daily-routine") && (
-          <label>
-            Repeats
-            <select
-              name="frequency"
-              defaultValue={type === "daily-routine" ? "daily" : "weekly"}
-            >
-              <option value="daily">Every day</option>
-              <option value="weekdays">Weekdays</option>
-              <option value="weekly">Every week</option>
-              <option value="selected-days">Selected weekdays</option>
-              <option value="monthly">Every month</option>
-            </select>
-          </label>
+          <>
+            <label>
+              Repeats
+              <select
+                name="frequency"
+                defaultValue={type === "daily-routine" ? "daily" : "weekly"}
+              >
+                <option value="daily">Every day</option>
+                <option value="weekdays">Weekdays</option>
+                <option value="weekly">Every week</option>
+                <option value="selected-days">Selected weekdays</option>
+                <option value="monthly">Every month</option>
+              </select>
+            </label>
+            {editing &&
+              (editing.origin === "recurring" ||
+                editing.origin === "daily-routine") && (
+                <label>
+                  Apply changes to
+                  <select name="scope" defaultValue="occurrence">
+                <option value="occurrence">Change only this one</option>
+                <option value="future">Change this and future tasks</option>
+                <option value="series">Change the whole repeating task</option>
+                  </select>
+                </label>
+              )}
+          </>
         )}
         <button
           type="button"
           className="advanced-toggle"
           onClick={() => setAdvanced(!advanced)}
         >
-          Advanced details <ChevronRight className={advanced ? "rotate" : ""} />
+          {advanced?"Fewer options":"Add details"} <ChevronRight className={advanced ? "rotate" : ""} />
         </button>
         {advanced && (
           <div className="advanced">
@@ -991,8 +1160,8 @@ function PlanDialog({
       <div className="modal plan-modal">
         <div className="modal-head">
           <div>
-            <span className="eyebrow">Conflict-free preview</span>
-            <h2>Your proposed plan</h2>
+          <span className="eyebrow">A gentle plan</span>
+          <h2>Here is one way your day could work</h2>
           </div>
           <button className="icon-btn" onClick={onClose}>
             <X />
@@ -1090,9 +1259,9 @@ function Matrix({
   return (
     <main className="page">
       <div className="page-head">
-        <span className="eyebrow">Priorities</span>
-        <h1>Eisenhower Matrix</h1>
-        <p>See the trade-offs, then decide what deserves your time.</p>
+        <span className="eyebrow">Plan</span>
+        <h1>What matters most?</h1>
+        <p>A simple view of what to do first and what can wait.</p>
       </div>
       <div className="matrix">
         {groups.map(([id, title, sub]) => (
@@ -1134,13 +1303,13 @@ function RecurringView({
     <main className="page">
       <div className="page-head split">
         <div>
-          <span className="eyebrow">Rhythms</span>
-          <h1>Repeating tasks</h1>
-          <p>Definitions are resolved only when you view a date.</p>
+          <span className="eyebrow">Routines</span>
+          <h1>Things you do regularly</h1>
+          <p>Pause anything you do not need for a while.</p>
         </div>
         <button className="primary" onClick={onAdd}>
           <CirclePlus />
-          New repeating task
+          Add a routine
         </button>
       </div>
       <div className="table-list">
@@ -1157,15 +1326,15 @@ function RecurringView({
               </p>
             </div>
             <button className="secondary" onClick={() => onToggle(t.id)}>
-              {t.active ? "Pause" : "Resume"}
+              {t.active ? "Pause routine" : "Resume routine"}
             </button>
           </article>
         ))}
         {!tasks.length && (
           <Empty
             icon={<RefreshCw />}
-            title="No repeating tasks yet"
-            body="Create a routine or a recurring task to see it on matching dates."
+            title="No routines yet"
+            body="Add something you want Stillday to remember for you."
           />
         )}
       </div>
@@ -1216,10 +1385,12 @@ function SettingsView({
   state,
   setState,
   flash,
+  shared,
 }: {
   state: PlannerState;
-  setState: (s: PlannerState) => void;
+  setState: Dispatch<SetStateAction<PlannerState>>;
   flash: (s: string) => void;
+  shared: ReturnType<typeof useSharedPlanner>;
 }) {
   const file = useRef<HTMLInputElement>(null);
   const patch = (p: Partial<PlannerState["settings"]>) =>
@@ -1306,6 +1477,34 @@ function SettingsView({
         </div>
       </section>
       <section>
+        <h2>Focus notifications</h2>
+        <p className="muted">
+          Optionally show a browser notification when a Focus timer finishes.
+          Stillday only asks after you press Enable.
+        </p>
+        <button
+          className="secondary"
+          onClick={async () => {
+            if (state.settings.notificationsEnabled) {
+              patch({ notificationsEnabled: false });
+              flash("Focus notifications disabled");
+              return;
+            }
+            const result = await enableNotifications();
+            patch({
+              notificationsEnabled: result.enabled,
+              notificationPrompted: true,
+            });
+            flash(result.reason);
+          }}
+        >
+          {state.settings.notificationsEnabled
+            ? "Disable notifications"
+            : "Enable notifications"}
+        </button>
+      </section>
+      <SharingPanel state={state} setState={setState} session={shared.session} status={shared.status} onSessionChanged={shared.refreshSession} flash={flash}/>
+      <section>
         <h2>Your data</h2>
         <div className="data-actions">
           <button
@@ -1361,12 +1560,7 @@ function SettingsView({
           <button
             className="danger"
             onClick={() => {
-              if (
-                confirm(
-                  "Clear every task and preference stored in this browser? This cannot be undone unless you exported a backup.",
-                )
-              )
-                setState(defaultState());
+              runConfirmed(()=>confirm("Clear every task and preference stored in this browser? This cannot be undone unless you exported a backup."),()=>setState(defaultState()));
             }}
           >
             Clear all data
@@ -1378,57 +1572,67 @@ function SettingsView({
 }
 function FocusDialog({
   task,
+  notificationsEnabled,
   onClose,
   onComplete,
 }: {
   task: DisplayTask;
+  notificationsEnabled: boolean;
   onClose: () => void;
   onComplete: () => void;
 }) {
-  const key = "stillday-focus";
   const [running, setRunning] = useState(false),
+    [useTimer, setUseTimer] = useState(false),
     [remaining, setRemaining] = useState(() => {
-      const raw = localStorage.getItem(key);
-      return raw ? JSON.parse(raw).remaining : task.estimatedMinutes * 60;
+      const restored = loadFocusState();
+      return restored?.taskId === task.id
+        ? restored.remaining
+        : task.estimatedMinutes * 60;
     });
   useEffect(() => {
-    localStorage.setItem(
-      key,
-      JSON.stringify({ taskId: task.id, remaining, running }),
-    );
-    if (!running) return;
+    saveFocusState({
+      taskId: task.id,
+      remaining,
+      running,
+      updatedAt: Date.now(),
+    });
+    if (remaining === 0 && notificationsEnabled)
+      notifyFocusComplete(task.title);
+    if (!running || !useTimer) return;
     const i = setInterval(
       () => setRemaining((r: number) => Math.max(0, r - 1)),
       1000,
     );
     return () => clearInterval(i);
-  }, [running, remaining, task.id]);
+  }, [running, useTimer, remaining, task.id, task.title, notificationsEnabled]);
   return (
     <div className="modal-backdrop focus-backdrop">
       <div className="focus-dialog">
         <button className="icon-btn close-focus" onClick={onClose}>
           <X />
         </button>
-        <span className="eyebrow">Focus mode</span>
+        <span className="eyebrow">One thing at a time</span>
         <h1>{task.title}</h1>
         <p>{task.notes || "One thing at a time."}</p>
-        <div className="timer">
+        {useTimer&&<div className="timer">
           {String(Math.floor(remaining / 60)).padStart(2, "0")}:
           {String(remaining % 60).padStart(2, "0")}
-        </div>
+        </div>}
         <div className="focus-controls">
           <button
             className="primary round"
             onClick={() => setRunning(!running)}
           >
             {running ? <Clock3 /> : <Play />}
-            {running ? "Pause" : "Start"}
+            {running ? "Pause" : "Start task"}
           </button>
+          {!running&&<button className="secondary" onClick={()=>{setUseTimer(true);setRemaining(15*60);setRunning(true)}}>15-minute focus</button>}
           <button
             className="secondary"
             onClick={() => {
               setRunning(false);
               setRemaining(task.estimatedMinutes * 60);
+              clearFocusState();
             }}
           >
             <RotateCcw />
@@ -1466,8 +1670,7 @@ function Onboarding({
         <span className="eyebrow">Welcome to Stillday</span>
         <h1>Give your day some shape.</h1>
         <p>
-          Capture loose thoughts in the Brain Dump, place fixed commitments on
-          the schedule, then let Auto-Plan find calm gaps for the rest.
+          Add anything on your mind, choose what belongs today, then start with one task.
         </p>
         <div className="onboarding-steps">
           <span>

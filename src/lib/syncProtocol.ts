@@ -1,0 +1,4 @@
+import type { PlannerState } from '../types'
+export interface ProtocolSnapshot{plannerId:string;revision:number;state:PlannerState;operationIds:Set<string>}
+export type ProtocolResult={ok:true;duplicate:boolean;snapshot:ProtocolSnapshot}|{ok:false;reason:'unauthorized'|'stale'}
+export function applyProtocolSnapshot(snapshot:ProtocolSnapshot,memberPlannerId:string,operationId:string,baseRevision:number,state:PlannerState):ProtocolResult{if(memberPlannerId!==snapshot.plannerId)return{ok:false,reason:'unauthorized'};if(snapshot.operationIds.has(operationId))return{ok:true,duplicate:true,snapshot};if(baseRevision!==snapshot.revision)return{ok:false,reason:'stale'};return{ok:true,duplicate:false,snapshot:{...snapshot,state,revision:snapshot.revision+1,operationIds:new Set(snapshot.operationIds).add(operationId)}}}

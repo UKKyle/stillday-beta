@@ -1,0 +1,9 @@
+import { afterEach,describe,expect,it,vi } from 'vitest'
+import { cleanup,fireEvent,render,screen } from '@testing-library/react'
+import { TodayOverview } from '../components/today/TodayOverview'
+import { MobileAgenda } from '../components/today/MobileAgenda'
+import { parseQuickEntry } from '../lib/quickEntry'
+import type { DisplayTask } from '../types'
+const item=(id:string,completed=false):DisplayTask=>({id,sourceId:id,origin:'one-off',title:id==='a'?'Call dentist':'Finished task',notes:'',date:'2026-08-01',estimatedMinutes:20,priority:'medium',urgent:false,important:false,preferredTime:'any',completed,locked:false})
+afterEach(cleanup)
+describe('simplified flows',()=>{it('adds a task using only its title',()=>expect(parseQuickEntry('Buy milk','2026-08-01')).toEqual({title:'Buy milk',type:'brain-dump'}));it('reliably understands tomorrow and every day',()=>{expect(parseQuickEntry('Call dentist tomorrow','2026-08-01').date).toBe('2026-08-02');expect(parseQuickEntry('Take medication every day','2026-08-01').type).toBe('daily-routine')});it('offers pick my next task from an empty Now area',()=>{const plan=vi.fn();render(<TodayOverview tasks={[]} timeFormat="12" onFocus={vi.fn()} onComplete={vi.fn()} onAdd={vi.fn()} onPlan={plan}/>);fireEvent.click(screen.getByRole('button',{name:'Choose for me'}));expect(plan).toHaveBeenCalledWith('next')});it('opens a suggested task directly',()=>{const focus=vi.fn();render(<TodayOverview tasks={[item('a')]} timeFormat="12" onFocus={focus} onComplete={vi.fn()} onAdd={vi.fn()} onPlan={vi.fn()}/>);fireEvent.click(screen.getByRole('button',{name:'Start'}));expect(focus).toHaveBeenCalled()});it('hides completed tasks from the mobile agenda',()=>{render(<MobileAgenda tasks={[item('a'),item('b',true)]} timeFormat="12" onOpen={vi.fn()} onComplete={vi.fn()}/>);expect(screen.getByText('Call dentist')).toBeInTheDocument();expect(screen.queryByText('Finished task')).not.toBeInTheDocument()})})
